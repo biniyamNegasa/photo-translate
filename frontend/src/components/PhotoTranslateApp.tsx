@@ -6,6 +6,7 @@ import {
   createTranslationJob,
   deleteJob,
   downloadMedia,
+  fetchJob,
   fetchLanguages,
   fetchSystemStatus,
   getBatchZipUrl,
@@ -59,6 +60,38 @@ type ExtendedSystemStatus = SystemStatus & {
   max_batch_images?: number;
 };
 
+const LAST_JOB_STORAGE_KEY = "photo-translate:last-job-id";
+const SAVED_JOB_ID_RE = /^[a-f0-9]{12,64}$/;
+
+function saveLastJobId(jobId: string | null): void {
+  try {
+    if (jobId) {
+      window.localStorage.setItem(LAST_JOB_STORAGE_KEY, jobId);
+    } else {
+      window.localStorage.removeItem(LAST_JOB_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+function loadLastJobId(): string | null {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const fromUrl = params.get("job")?.trim();
+    if (fromUrl && SAVED_JOB_ID_RE.test(fromUrl)) {
+      return fromUrl;
+    }
+    const fromStorage = window.localStorage.getItem(LAST_JOB_STORAGE_KEY)?.trim();
+    if (fromStorage && SAVED_JOB_ID_RE.test(fromStorage)) {
+      return fromStorage;
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+  return null;
+}
+
 function isTerminalJobStatus(status: string): boolean {
   return status === "completed" || status === "failed" || status === "partial";
 }
@@ -109,7 +142,7 @@ export const PhotoTranslateApp: React.FC = () => {
 
   const maxUploadFiles =
     typeof status?.max_batch_images === "number" && status.max_batch_images > 0
-      ? Math.min(DEFAULT_MAX_UPLOAD_FILES, status.max_batch_images)
+      ? status.max_batch_images
       : DEFAULT_MAX_UPLOAD_FILES;
   const maxUploadMb =
     typeof status?.max_upload_mb === "number" && status.max_upload_mb > 0
@@ -186,6 +219,62 @@ export const PhotoTranslateApp: React.FC = () => {
         const firstAvailable = sys.translators.find((t) => t.available);
         if (firstAvailable) {
           setTranslator(firstAvailable.id);
+        }
+
+        // Restore last active/completed job across page reloads or backend restarts
+        const savedJobId = loadLastJobId();
+        if (savedJobId) {
+          const reqGen = ++jobRequestGenRef.current;
+          fetchJob(savedJobId)
+            .then((restored) => {
+              if (!mountedRef.current || jobRequestGenRef.current !== reqGen) return;
+              setJob(restored);
+              setSelectedItemId(restored.items[0]?.item_id || "");
+              setViewMode("split");
+              saveLastJobId(restored.job_id);
+              if (isTerminalJobStatus(restored.status)) {
+                notifiedJobIdRef.current = restored.job_id;
+                return;
+              }
+              const unsub = subscribeJobEvents(
+                restored.job_id,
+                (updated) => {
+                  if (!mountedRef.current || jobRequestGenRef.current !== reqGen) {
+                    unsub();
+                    return;
+                  }
+                  setJob(updated);
+                  if (isTerminalJobStatus(updated.status)) {
+                    setSubmitting(false);
+                    const firstErr = updated.items.find((it) => it.error)?.error;
+                    if (updated.status === "failed" && firstErr) {
+                      setError(sanitizeErrorMessage(firstErr));
+                    }
+                    notifyJobFinished(updated);
+                  }
+                },
+                () => {
+                  if (!mountedRef.current || jobRequestGenRef.current !== reqGen) return;
+                  setSubmitting(false);
+                },
+                (streamErr) => {
+                  if (!mountedRef.current || jobRequestGenRef.current !== reqGen) return;
+                  setSubmitting(false);
+                  setError(
+                    sanitizeErrorMessage(streamErr.message, "Translation stream interrupted.")
+                  );
+                }
+              );
+              if (!mountedRef.current || jobRequestGenRef.current !== reqGen) {
+                unsub();
+                return;
+              }
+              unsubRef.current = unsub;
+            })
+            .catch(() => {
+              // Job expired or was deleted; clear stale saved reference quietly
+              saveLastJobId(null);
+            });
         }
       })
       .catch((err) => {
@@ -375,6 +464,7 @@ export const PhotoTranslateApp: React.FC = () => {
       }
 
       setJob(created);
+      saveLastJobId(created.job_id);
       setSelectedItemId(created.items[0]?.item_id || "");
       setShowInspector(false);
       setViewMode("split");
@@ -447,6 +537,7 @@ export const PhotoTranslateApp: React.FC = () => {
     unsubRef.current = null;
 
     const jobIdToDelete = job?.job_id;
+    saveLastJobId(null);
     setJob(null);
     setSelectedItemId("");
     setFiles([]);

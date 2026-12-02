@@ -5,7 +5,7 @@ const JOB_ID_RE = /^[a-f0-9]{12,64}$/;
 const ITEM_ID_RE = /^img_[0-9]{1,6}$/;
 const VALID_JOB_STATUSES = new Set(["queued", "processing", "completed", "failed", "partial"]);
 const TERMINAL_JOB_STATUSES = new Set(["completed", "failed", "partial"]);
-const MAX_SSE_ERRORS = 5;
+const MAX_SSE_ERRORS = 15;
 const MAX_ERROR_LENGTH = 240;
 const MAX_FILENAME_LENGTH = 120;
 

@@ -88,12 +88,42 @@ class JobManager:
         self._loop = asyncio.get_running_loop()
         self._queue = asyncio.Queue(maxsize=settings.max_active_jobs)
         self._rerender_sem = asyncio.Semaphore(MAX_CONCURRENT_RERENDERS)
+
+        # Reload non-expired jobs persisted on disk so jobs survive backend restarts
+        persisted = await asyncio.to_thread(storage.load_existing_jobs)
+        reloaded_count = 0
+        resumed_count = 0
+        for job in persisted:
+            if len(self._jobs) >= settings.max_active_jobs:
+                break
+            if job.job_id in self._jobs or job.job_id in self._deleted_jobs:
+                continue
+            self._jobs[job.job_id] = job
+            reloaded_count += 1
+            if job.status in (JobStatus.QUEUED, JobStatus.PROCESSING):
+                # Reset any mid-flight items back to QUEUED so interrupted batches resume cleanly
+                for it in job.items:
+                    if it.status not in (ItemStatus.COMPLETED, ItemStatus.NO_TEXT, ItemStatus.FAILED):
+                        it.status = ItemStatus.QUEUED
+                        it.stage_message = "Queued (resumed)"
+                job.expires_at = time.time() + settings.job_ttl_seconds
+                try:
+                    self._queue.put_nowait(job.job_id)
+                    resumed_count += 1
+                except asyncio.QueueFull:
+                    break
+
         self._workers = [
             asyncio.create_task(self._worker_loop(idx))
             for idx in range(settings.worker_concurrency)
         ]
         self._reaper_task = asyncio.create_task(self._ttl_reaper_loop())
-        logger.info("JobManager started with %d worker(s).", settings.worker_concurrency)
+        logger.info(
+            "JobManager started with %d worker(s) (reloaded %d persisted job(s), resumed %d).",
+            settings.worker_concurrency,
+            reloaded_count,
+            resumed_count,
+        )
 
     async def stop(self) -> None:
         # Notify all active SSE subscribers so streaming generators exit cleanly
@@ -216,7 +246,7 @@ class JobManager:
             cumulative_pixels = 0
             for idx, (fname, raw_bytes) in enumerate(extracted):
                 item_id = f"img_{idx + 1:03d}"
-                remaining_pixels = MAX_BATCH_PIXELS - cumulative_pixels
+                remaining_pixels = settings.max_batch_pixels - cumulative_pixels
                 try:
                     w, h, fmt = storage.save_original_image(
                         job_id,
@@ -414,6 +444,8 @@ class JobManager:
             async with sem:
                 if self._is_deleted(job.job_id):
                     return False
+                if item.status in (ItemStatus.COMPLETED, ItemStatus.NO_TEXT):
+                    return True
                 succeeded = False
                 try:
                     await asyncio.to_thread(self._process_single_item, job, item)
@@ -437,6 +469,7 @@ class JobManager:
                             for it in job.items
                             if it.status in (ItemStatus.COMPLETED, ItemStatus.NO_TEXT, ItemStatus.FAILED)
                         )
+                        job.expires_at = time.time() + settings.job_ttl_seconds
                         await asyncio.to_thread(storage.save_job_meta, job)
                         self._publish(job, "update")
                 return succeeded
@@ -447,6 +480,7 @@ class JobManager:
 
         any_succeeded = any(results)
         job.status = JobStatus.COMPLETED if (any_succeeded or not job.items) else JobStatus.FAILED
+        job.expires_at = time.time() + settings.job_ttl_seconds
         await asyncio.to_thread(storage.save_job_meta, job)
         self._publish(job, "update")
         self._publish(job, "done")
@@ -578,12 +612,26 @@ class JobManager:
                 logger.warning("TTL reaper error: %s", exc)
 
     async def evict_expired_jobs(self, now: Optional[float] = None) -> List[str]:
-        """Evict expired jobs both from in-memory state and from disk, closing active SSE streams."""
+        """Evict expired jobs both from in-memory state and from disk, closing active SSE streams.
+        Never evicts jobs that are still queued or actively processing.
+        """
         now = now if now is not None else time.time()
+        protected_ids = {
+            jid
+            for jid, job in list(self._jobs.items())
+            if job.status in (JobStatus.QUEUED, JobStatus.PROCESSING)
+        } | set(self._active_tasks.keys())
+
         expired_in_mem = [
-            jid for jid, job in list(self._jobs.items()) if job.expires_at < now
+            jid
+            for jid, job in list(self._jobs.items())
+            if jid not in protected_ids and job.expires_at < now
         ]
-        removed_on_disk = await asyncio.to_thread(storage.cleanup_expired, now)
+        removed_on_disk = await asyncio.to_thread(
+            storage.cleanup_expired,
+            now,
+            protected_ids,
+        )
         evicted = sorted(set(expired_in_mem) | set(removed_on_disk))
 
         for jid in evicted:

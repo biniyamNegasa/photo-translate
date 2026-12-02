@@ -27,12 +27,12 @@ SUPPORTED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 ALLOWED_PIL_FORMATS = ("PNG", "JPEG", "WEBP", "BMP")
 
 MAX_IMAGE_PIXELS = 25_000_000
-MAX_IMAGE_DIMENSION = 8192
-MAX_BATCH_PIXELS = 150_000_000
+MAX_IMAGE_DIMENSION = 16384
+MAX_BATCH_PIXELS = 3_000_000_000
 
-MAX_ZIP_ENTRIES = 1000
+MAX_ZIP_ENTRIES = 5000
 ZIP_CHUNK_SIZE = 64 * 1024
-DEFAULT_MAX_UNCOMPRESSED_CAP = 250 * 1024 * 1024
+DEFAULT_MAX_UNCOMPRESSED_CAP = 2 * 1024 * 1024 * 1024
 
 JOB_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 ITEM_ID_RE = re.compile(r"^img_[0-9]{3,6}$")
@@ -515,8 +515,41 @@ class JobStorage:
         if jdir.exists():
             shutil.rmtree(jdir, ignore_errors=True)
 
-    def cleanup_expired(self, now: Optional[float] = None) -> List[str]:
+    def load_existing_jobs(self, now: Optional[float] = None) -> List[JobInfo]:
+        """Reload all non-expired jobs from disk so jobs survive backend restarts."""
         now = now or time.time()
+        loaded: List[JobInfo] = []
+        root_resolved = self.root.resolve()
+        if not root_resolved.is_dir():
+            return loaded
+        for child in root_resolved.iterdir():
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if child.resolve().parent != root_resolved:
+                continue
+            if not JOB_ID_RE.fullmatch(child.name):
+                continue
+            meta_file = child / "job.json"
+            if not meta_file.is_file():
+                continue
+            try:
+                job = JobInfo.model_validate_json(meta_file.read_text(encoding="utf-8"))
+                if job.job_id != child.name:
+                    continue
+                if job.expires_at >= now:
+                    loaded.append(job)
+            except Exception as exc:
+                logger.warning("Skipping unreadable persisted job %s: %s", child.name, exc)
+        loaded.sort(key=lambda j: j.created_at, reverse=True)
+        return loaded
+
+    def cleanup_expired(
+        self,
+        now: Optional[float] = None,
+        protected_job_ids: Optional[set] = None,
+    ) -> List[str]:
+        now = now or time.time()
+        protected = protected_job_ids or set()
         removed: List[str] = []
         root_resolved = self.root.resolve()
         if not root_resolved.is_dir():
@@ -525,6 +558,8 @@ class JobStorage:
             if child.is_symlink() or not child.is_dir():
                 continue
             if child.resolve().parent != root_resolved:
+                continue
+            if child.name in protected:
                 continue
             meta_file = child / "job.json"
             expired = False

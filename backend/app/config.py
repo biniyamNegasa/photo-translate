@@ -66,9 +66,10 @@ class Settings(BaseSettings):
     rate_limit_actions_per_minute: int = Field(default=120, ge=1, le=100000)
 
     # Ephemeral storage & batch limits
-    job_ttl_seconds: int = Field(default=3600, ge=60, le=86400)  # 1 hour default TTL
-    max_upload_mb: int = Field(default=100, ge=1, le=500)
-    max_batch_images: int = Field(default=100, ge=1, le=500)
+    job_ttl_seconds: int = Field(default=86400, ge=60, le=604800)  # 24 hours default TTL (up to 7 days)
+    max_upload_mb: int = Field(default=500, ge=1, le=4096)
+    max_batch_images: int = Field(default=500, ge=1, le=2000)
+    max_batch_pixels: int = Field(default=3_000_000_000, ge=25_000_000, le=10_000_000_000)
     max_active_jobs: int = Field(default=64, ge=1, le=1000)
     worker_concurrency: int = Field(default=2, ge=1, le=16)
     item_concurrency: int = Field(default=3, ge=1, le=16)  # Parallel images in flight per batch job

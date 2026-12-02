@@ -636,3 +636,52 @@ def test_sanitized_pipeline_error_and_active_job_capacity_cap():
 
             client.delete(f"/api/jobs/{jid}")
 
+
+
+def test_active_job_never_evicted_and_persisted_job_reloads_on_restart():
+    png = _make_png_bytes()
+
+    with patch(
+        "app.services.jobs.process_image_pipeline",
+        side_effect=lambda image_rgb, *a, **kw: (image_rgb.copy(), image_rgb.copy(), {}, []),
+    ):
+        # 1. Create and complete a job, then simulate backend restart
+        with TestClient(app) as client:
+            r = client.post(
+                "/api/jobs",
+                data={"target_lang": "en", "source_lang": "auto", "translator": "google"},
+                files=[("files", ("persist.png", png, "image/png"))],
+            )
+            assert r.status_code == 200
+            jid = r.json()["job_id"]
+
+            job = None
+            for _ in range(50):
+                job = client.get(f"/api/jobs/{jid}").json()
+                if job["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.05)
+            assert job is not None and job["status"] == "completed"
+            assert job["expires_at"] >= job["created_at"] + settings.job_ttl_seconds - 5
+
+        # Wipe in-memory jobs to simulate a fresh process restart
+        job_manager._jobs.clear()
+
+        # 2. On next startup, the non-expired job must be reloaded and accessible via API
+        with TestClient(app) as client:
+            r_reloaded = client.get(f"/api/jobs/{jid}")
+            assert r_reloaded.status_code == 200
+            assert r_reloaded.json()["job_id"] == jid
+            assert r_reloaded.json()["status"] == "completed"
+
+            # 3. Active (processing) jobs must NOT be evicted even if now > expires_at
+            in_mem = job_manager.get_job(jid)
+            assert in_mem is not None
+            in_mem.status = JobStatus.PROCESSING
+            evicted = asyncio.run(job_manager.evict_expired_jobs(now=in_mem.expires_at + 1000))
+            assert jid not in evicted
+            assert job_manager.get_job(jid) is not None
+
+            # Restore terminal status and clean up
+            in_mem.status = JobStatus.COMPLETED
+            assert client.delete(f"/api/jobs/{jid}").status_code == 200

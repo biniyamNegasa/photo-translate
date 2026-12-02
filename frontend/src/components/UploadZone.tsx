@@ -4,8 +4,8 @@ import React, { useRef, useState } from "react";
 import { formatCount } from "../lib/notifications";
 import { LoaderIcon, UploadIcon, XIcon } from "./Icons";
 
-export const DEFAULT_MAX_UPLOAD_FILES = 100;
-export const DEFAULT_MAX_UPLOAD_MB = 100;
+export const DEFAULT_MAX_UPLOAD_FILES = 500;
+export const DEFAULT_MAX_UPLOAD_MB = 500;
 
 const ALLOWED_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".zip"]);
 const ALLOWED_IMAGE_MIMES = new Set([

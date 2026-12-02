@@ -264,7 +264,9 @@ def test_mask_clamps_dilation_kernels_on_giant_box():
 
 
 def test_pipeline_rejects_oversized_image():
-    too_wide = np.zeros((10, 9000, 3), dtype=np.uint8)
+    from app.services.pipeline import MAX_PIPELINE_DIMENSION
+
+    too_wide = np.zeros((10, MAX_PIPELINE_DIMENSION + 100, 3), dtype=np.uint8)
     with pytest.raises(ValueError, match="exceed maximum"):
         process_image_pipeline(too_wide, source_lang="en", target_lang="es", use_lama=False)
 

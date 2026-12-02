@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 StageCallback = Callable[[ItemStatus, str], None]
 
-MAX_PIPELINE_DIMENSION = 8192
+MAX_PIPELINE_DIMENSION = 16384
 MAX_PIPELINE_PIXELS = 25_000_000
 MAX_BLOCKS_PER_IMAGE = 150
 
